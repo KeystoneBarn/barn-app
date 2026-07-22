@@ -32,10 +32,15 @@ TODAY = today_local().isoformat()
 # ---------------------------------------------------------------------------
 st.markdown("""
 <style>
-    .block-container { padding-top: 1.5rem; max-width: 780px; }
+    .block-container { padding-top: 3.2rem; max-width: 780px; }
     div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 14px; }
     .chip { display:inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; color: white; }
     .badge { display:inline-block; padding: 2px 8px; border-radius: 6px; font-size: 0.7rem; font-weight: 700; color: white; margin-right: 4px; }
+    /* Streamlit stacks columns vertically on narrow/mobile widths by default —
+       that breaks anything meant to sit side-by-side (button pairs, the
+       7-across calendar grid). Force row layout always. */
+    div[data-testid="stHorizontalBlock"] { flex-direction: row !important; flex-wrap: nowrap !important; gap: 0.4rem !important; }
+    div[data-testid="stHorizontalBlock"] > div[data-testid="column"] { min-width: 0 !important; width: auto !important; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -112,22 +117,15 @@ if st.session_state.role is None:
 
 
 # ---------------------------------------------------------------------------
-# Top bar
+# Top bar — just navigation, kept minimal so it doesn't collide with
+# Streamlit Cloud's own floating toolbar at the very top of the viewport.
 # ---------------------------------------------------------------------------
-top_l, top_r = st.columns([3, 1])
-with top_l:
-    if st.session_state.view == "horse":
-        if st.button("← Home"):
-            st.session_state.view = "home"
-            st.rerun()
-    else:
-        st.markdown("### 🐴 Barn Home")
-with top_r:
-    role_label = "Owner" if st.session_state.role == "owner" else "Staff"
-    st.caption(f"Signed in: **{role_label}**")
-    if st.button("Log out", key="logout"):
-        st.session_state.role = None
+if st.session_state.view == "horse":
+    if st.button("← Home"):
+        st.session_state.view = "home"
         st.rerun()
+else:
+    st.markdown("### 🐴 Barn Home")
 
 
 # ---------------------------------------------------------------------------
@@ -508,7 +506,8 @@ def render_timeline_html(med_courses, feed_history, hay_batches):
 
 
 def home_page():
-    # Weather & pasture — real live data (Open-Meteo, free, no key)
+    # Weather & pasture — real live data (Open-Meteo, free, no key), kept
+    # deliberately compact — this is a glance-at-it widget, not a report.
     with st.container(border=True):
         st.subheader("🌤️ Weather & Pasture")
         cond = db.fetch_live_conditions()
@@ -516,55 +515,48 @@ def home_page():
         if cond is None:
             st.error("Couldn't reach the weather service right now — showing nothing rather than stale/fake data. Try refreshing in a bit.")
         else:
-            # Compact "widget" row: big current temp + icon, then small stat chips
-            wc1, wc2 = st.columns([1, 3])
-            with wc1:
-                temp_str = f'{cond["temp_f"]:.0f}°F' if cond.get("temp_f") is not None else "—"
-                st.markdown(
-                    f'<div style="text-align:center;">'
-                    f'<div style="font-size:2.5rem; line-height:1;">{cond.get("icon","🌡️")}</div>'
-                    f'<div style="font-size:1.8rem; font-weight:700;">{temp_str}</div>'
-                    f'</div>',
-                    unsafe_allow_html=True,
-                )
-            with wc2:
-                s1, s2, s3, s4 = st.columns(4)
-                hi = cond.get("today_high")
-                lo = cond.get("today_low")
-                s1.metric("High/Low", f'{hi:.0f}° / {lo:.0f}°' if hi is not None and lo is not None else "—")
-                s2.metric("Humidity", f'{cond["humidity_pct"]:.0f}%' if cond.get("humidity_pct") is not None else "—")
-                s3.metric("AQI", f'{cond["aqi"]:.0f}' if cond.get("aqi") is not None else "—")
-                pollen_str = f'{cond["pollen_dominant"]}' if cond.get("pollen_dominant") else "—"
-                s4.metric("Pollen", pollen_str)
-            st.caption(
-                f"Live from Open-Meteo for your farm's set location. Pollen shown is the highest of grass/birch/alder/ragweed "
-                f"({cond['pollen_dominant']} at {cond['pollen_value']:.1f} grains/m³)." if cond.get("pollen_dominant") else
-                "Live from Open-Meteo for your farm's set location. Pollen data unavailable for this location right now."
+            temp_str = f'{cond["temp_f"]:.0f}°F' if cond.get("temp_f") is not None else "—"
+            hi = cond.get("today_high")
+            lo = cond.get("today_low")
+            hilo_str = f'{hi:.0f}°/{lo:.0f}°' if hi is not None and lo is not None else "—"
+            hum_str = f'{cond["humidity_pct"]:.0f}%' if cond.get("humidity_pct") is not None else "—"
+            aqi_str = f'{cond["aqi"]:.0f}' if cond.get("aqi") is not None else "—"
+            pollen_str = cond.get("pollen_dominant") or "—"
+
+            st.markdown(
+                f'<div style="display:flex; align-items:center; gap:12px;">'
+                f'<div style="font-size:2rem; line-height:1;">{cond.get("icon","🌡️")}</div>'
+                f'<div style="font-size:1.5rem; font-weight:700; white-space:nowrap;">{temp_str}</div>'
+                f'<div style="font-size:0.72rem; color:#999; line-height:1.35;">'
+                f'High/Low {hilo_str} · Humidity {hum_str}<br>AQI {aqi_str} · Pollen {pollen_str}'
+                f'</div></div>',
+                unsafe_allow_html=True,
             )
 
-            # Fructan risk — real heuristic from last night's low + today's sun/dryness
             risk = db.fructan_risk(cond)
             if risk:
                 st.markdown(
-                    f'<div style="background:{risk["color"]}22; border:1px solid {risk["color"]}; border-radius:10px; padding:10px 14px; margin-top:8px;">'
-                    f'<span style="color:{risk["color"]}; font-weight:700;">🌾 Fructan Risk: {risk["level"]}</span><br>'
-                    f'<span style="font-size:0.85rem; color:#aaa;">Last night\'s low: {risk["night_low"]:.0f}°F'
-                    f'{" · Sunny today" if risk["sunny"] else ""}{" · Dry (little recent rain)" if risk["dry"] else ""}</span>'
+                    f'<div style="background:{risk["color"]}22; border:1px solid {risk["color"]}; border-radius:8px; '
+                    f'padding:6px 10px; margin-top:6px; font-size:0.78rem;">'
+                    f'<span style="color:{risk["color"]}; font-weight:700;">🌾 Fructan Risk: {risk["level"]}</span>'
+                    f' <span style="color:#999;">— night low {risk["night_low"]:.0f}°F'
+                    f'{", sunny" if risk["sunny"] else ""}{", dry" if risk["dry"] else ""}</span>'
                     f'</div>',
                     unsafe_allow_html=True,
                 )
-                st.caption("Heuristic based on cool nights + sunny/dry days — a general heads-up, not a substitute for hay analysis or vet guidance.")
 
         note_key = "editing_pasture_note"
         pasture_note = db.get_setting("pasture_note", "")
-        st.markdown("**Pasture note**")
         if not st.session_state.get(note_key):
-            st.warning(pasture_note if pasture_note else "Nothing noted.")
-            if st.button("✏️ Edit pasture note"):
-                st.session_state[note_key] = True
-                st.rerun()
+            pc1, pc2 = st.columns([5, 1])
+            with pc1:
+                st.caption(f"📋 {pasture_note}" if pasture_note else "_No pasture note._")
+            with pc2:
+                if st.button("✏️", key="edit_pasture_note_btn"):
+                    st.session_state[note_key] = True
+                    st.rerun()
         else:
-            new_note = st.text_area("Pasture note", value=pasture_note, key="pasture_note_input")
+            new_note = st.text_area("Pasture note", value=pasture_note, key="pasture_note_input", label_visibility="collapsed")
             c1, c2 = st.columns(2)
             with c1:
                 if st.button("Save", key="save_pasture_note"):
@@ -577,9 +569,9 @@ def home_page():
                     st.rerun()
 
         if st.session_state.role == "owner":
-            with st.expander("📍 Farm location (for live weather accuracy)"):
+            with st.expander("📍 Farm location"):
                 cur_lat, cur_lon = db.get_farm_location()
-                st.caption("Defaults to an approximate location — set this to your farm's actual coordinates for accurate local weather/AQI/pollen.")
+                st.caption("Set to your farm's actual coordinates for accurate local weather/AQI/pollen.")
                 loc_lat = st.number_input("Latitude", value=cur_lat, format="%.4f", key="farm_lat_input")
                 loc_lon = st.number_input("Longitude", value=cur_lon, format="%.4f", key="farm_lon_input")
                 if st.button("Save location", key="save_farm_location"):
@@ -677,6 +669,14 @@ def home_page():
                 st.caption("No matches.")
             for e in results:
                 render_entry_row(e, show_animal=True, key_prefix="search")
+
+    # Signed-in status + log out — lives here only, not repeated on every page
+    st.markdown("---")
+    role_label = "Owner" if st.session_state.role == "owner" else "Staff"
+    st.caption(f"Signed in: **{role_label}**")
+    if st.button("Log out", key="logout"):
+        st.session_state.role = None
+        st.rerun()
 
 
 # ---------------------------------------------------------------------------
