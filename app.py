@@ -1,7 +1,9 @@
 import streamlit as st
 import os
 import uuid
+import calendar as cal_module
 from datetime import datetime, date, timedelta
+from zoneinfo import ZoneInfo
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.express as px
@@ -12,7 +14,17 @@ st.set_page_config(page_title="Barn Home", page_icon="🐴", layout="centered")
 db.init_db()
 db.seed_if_empty()
 
-TODAY = date.today().isoformat()
+# Streamlit Cloud's server runs in UTC — using date.today() directly would
+# show "tomorrow" in the evening for anyone west of it. Anchor to the farm's
+# actual timezone instead. Adjust this if the farm is ever in a different zone.
+FARM_TIMEZONE = "America/Chicago"
+
+
+def today_local():
+    return datetime.now(ZoneInfo(FARM_TIMEZONE)).date()
+
+
+TODAY = today_local().isoformat()
 
 # ---------------------------------------------------------------------------
 # Light CSS — horse colors show up as chip/badge backgrounds via inline style,
@@ -202,7 +214,7 @@ def voice_log_section():
 
         if st.session_state.voice_parsed is None:
             st.caption("Talk through everything you did — tap the mic on your phone's keyboard in the box below.")
-            vdate = st.date_input("Date", value=date.today(), key="voice_date")
+            vdate = st.date_input("Date", value=today_local(), key="voice_date")
             vtext = st.text_area(
                 "Dictation",
                 placeholder="e.g. Farrier came and trimmed Tammy and Hugo. Gave Ulyssa her Citrazine...",
@@ -290,49 +302,289 @@ def voice_log_section():
 # ---------------------------------------------------------------------------
 # Home page
 # ---------------------------------------------------------------------------
-def home_page():
-    # Staff whiteboard — first thing on the page, editable by anyone
-    with st.container(border=True):
-        st.subheader("📋 Staff Note")
-        current = db.get_setting("staff_note", "")
-        edit_key = "editing_staff_note"
-        if not st.session_state.get(edit_key):
-            st.write(current if current else "_Nothing posted — tap Edit to leave a note._")
-            if st.button("✏️ Edit", key="edit_staff_note_btn"):
-                st.session_state[edit_key] = True
-                st.rerun()
+def quick_add_form(key_prefix, default_animal_name=None):
+    all_animals = db.get_animals()
+    names = [a["name"] for a in all_animals]
+    types = [t["name"] for t in db.get_activity_types()]
+
+    default = [default_animal_name] if default_animal_name else []
+    qa_animals = st.multiselect("Horses", names, default=default, key=f"qa_animals_{key_prefix}")
+
+    count_key = f"qa_date_count_{key_prefix}"
+    if count_key not in st.session_state:
+        st.session_state[count_key] = 1
+
+    st.markdown("**Dates**")
+    for i in range(st.session_state[count_key]):
+        dc1, dc2 = st.columns([5, 1])
+        with dc1:
+            st.date_input("Date" if i == 0 else f"Date {i+1}", value=today_local(), key=f"qa_date_{key_prefix}_{i}", label_visibility="collapsed")
+        with dc2:
+            if st.session_state[count_key] > 1 and i == st.session_state[count_key] - 1:
+                if st.button("✕", key=f"qa_date_remove_{key_prefix}_{i}"):
+                    st.session_state[count_key] -= 1
+                    st.rerun()
+    if st.button("＋ Add another date", key=f"qa_date_add_{key_prefix}"):
+        st.session_state[count_key] += 1
+        st.rerun()
+    st.caption("Pick more than one to log the same entry across several days.")
+
+    qa_type = st.selectbox("Type", types, key=f"qa_type_{key_prefix}")
+    qa_details = st.text_area("What happened?", key=f"qa_details_{key_prefix}", height=80)
+    st.caption("💡 Tip: tap the mic on your phone's keyboard to dictate this.")
+
+    qa_drug, qa_dose = "", ""
+    if qa_type == "Treatment":
+        catalog_meds = [c["name"] for c in db.get_catalog("Medication")]
+        qa_drug = st.selectbox("Drug (starts a new Medication timeline band)", [""] + catalog_meds, key=f"qa_drug_{key_prefix}")
+        qa_dose = st.text_input("Dose", key=f"qa_dose_{key_prefix}")
+
+    qa_file = st.file_uploader("Attach a photo/video/file", key=f"qa_file_{key_prefix}", type=None)
+
+    if st.button("Save entry", key=f"qa_save_{key_prefix}", type="primary"):
+        if not qa_details.strip() or not qa_animals:
+            st.error("Pick at least one horse and enter what happened.")
         else:
-            new_note = st.text_area("Note for whoever's in the barn", value=current, key="staff_note_input")
-            c1, c2 = st.columns(2)
-            with c1:
-                if st.button("Save", key="save_staff_note"):
-                    db.set_setting("staff_note", new_note)
-                    st.session_state[edit_key] = False
-                    st.rerun()
-            with c2:
-                if st.button("Cancel", key="cancel_staff_note"):
-                    st.session_state[edit_key] = False
-                    st.rerun()
+            attachment_path = save_upload(qa_file, "entries") if qa_file else ""
+            dates_list = [st.session_state[f"qa_date_{key_prefix}_{i}"].isoformat() for i in range(st.session_state[count_key])]
+            name_to_id = {a["name"]: a["id"] for a in all_animals}
+            for nm in qa_animals:
+                aid = name_to_id[nm]
+                for d_str in dates_list:
+                    db.add_entry(aid, d_str, qa_type, qa_details, attachment=attachment_path or "", created_by=st.session_state.role)
+                    if qa_type == "Treatment" and qa_drug:
+                        db.change_medication(aid, qa_drug, qa_dose, d_str)
+            st.session_state[count_key] = 1
+            st.success("Saved.")
+            st.rerun()
 
-    # Voice log
-    voice_log_section()
 
-    # Horse links
+WEEKDAY_LABELS = ["S", "M", "T", "W", "T", "F", "S"]
+
+
+def month_calendar_widget(key_prefix, all_entries, color_by="animal", show_animal=True):
+    """Real month grid with colored dots on days with activity — click a day
+    to see exactly what was logged. color_by='animal' dots by horse color
+    (for the all-horses homepage view); color_by='type' dots by entry type
+    color (for a single horse's own calendar, where the horse is already
+    implied)."""
+    month_key = f"{key_prefix}_cal_month"
+    day_key = f"{key_prefix}_cal_day"
+    if month_key not in st.session_state:
+        st.session_state[month_key] = today_local().replace(day=1)
+    if day_key not in st.session_state:
+        st.session_state[day_key] = None
+
+    month = st.session_state[month_key]
+    nav1, nav2, nav3 = st.columns([1, 3, 1])
+    with nav1:
+        if st.button("‹", key=f"{key_prefix}_cal_prev"):
+            st.session_state[month_key] = (month - timedelta(days=1)).replace(day=1)
+            st.rerun()
+    with nav2:
+        st.markdown(f"<div style='text-align:center; font-weight:700;'>{month.strftime('%B %Y')}</div>", unsafe_allow_html=True)
+    with nav3:
+        if st.button("›", key=f"{key_prefix}_cal_next"):
+            st.session_state[month_key] = (month.replace(day=28) + timedelta(days=4)).replace(day=1)
+            st.rerun()
+
+    entries_by_date = {}
+    for e in all_entries:
+        entries_by_date.setdefault(e["date"], []).append(e)
+
+    first_weekday_mon0, days_in_month = cal_module.monthrange(month.year, month.month)
+    first_dow_sun0 = (first_weekday_mon0 + 1) % 7  # convert Monday=0 to Sunday=0
+
+    headers = st.columns(7)
+    for h, label in zip(headers, WEEKDAY_LABELS):
+        h.markdown(f"<div style='text-align:center; font-size:0.7rem; font-weight:700; color:#888;'>{label}</div>", unsafe_allow_html=True)
+
+    today_str = today_local().isoformat()
+    day_num = 1
+    while day_num <= days_in_month:
+        row = st.columns(7)
+        for dow in range(7):
+            with row[dow]:
+                if (day_num == 1 and dow < first_dow_sun0) or day_num > days_in_month:
+                    st.write("")
+                    continue
+                d_str = date(month.year, month.month, day_num).isoformat()
+                day_entries = entries_by_date.get(d_str, [])
+                seen_colors = []
+                for e in day_entries:
+                    c = db.get_type_color(e["type"]) if color_by == "type" else e.get("animal_color", "#888")
+                    if c not in seen_colors:
+                        seen_colors.append(c)
+                label = f"🔸{day_num}" if d_str == today_str else str(day_num)
+                if st.button(label, key=f"{key_prefix}_day_{d_str}", width='stretch'):
+                    st.session_state[day_key] = None if st.session_state[day_key] == d_str else d_str
+                    st.rerun()
+                if seen_colors:
+                    dots = "".join(
+                        f'<span style="display:inline-block;width:5px;height:5px;border-radius:50%;'
+                        f'background:{c};margin:0 1px;"></span>' for c in seen_colors[:5]
+                    )
+                    st.markdown(f'<div style="text-align:center; margin-top:-6px;">{dots}</div>', unsafe_allow_html=True)
+                day_num += 1
+
+    sel = st.session_state[day_key]
+    if sel:
+        st.markdown("---")
+        st.markdown(f"**{sel}**")
+        day_entries = entries_by_date.get(sel, [])
+        if not day_entries:
+            st.caption("Nothing logged this day.")
+        for e in day_entries:
+            render_entry_row(e, show_animal=show_animal, key_prefix=f"{key_prefix}cal")
+
+
+def age_years(dob_str):
+    try:
+        dob = datetime.strptime(dob_str, "%Y-%m-%d").date()
+        today = today_local()
+        return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+    except Exception:
+        return None
+
+
+def render_timeline_html(med_courses, feed_history, hay_batches):
+    """Mobile-friendly timeline — proportional colored bars per lane, built
+    with plain HTML/CSS instead of a Plotly Gantt chart (which needs a wide
+    desktop viewport to read; on a narrow phone screen it just doesn't work)."""
+    tracks = [("Medication", med_courses, "#F59E0B"), ("Feed", feed_history, "#4B5563"), ("Hay", hay_batches, "#22C55E")]
+    all_dates = []
+    for _, rows, _ in tracks:
+        for r in rows:
+            all_dates.append(r["start"])
+            all_dates.append(r["end"] or TODAY)
+    if not all_dates:
+        st.caption("Nothing on the timeline yet.")
+        return
+
+    domain_start = min(all_dates)
+    domain_end = max(all_dates + [TODAY])
+    start_dt = datetime.strptime(domain_start, "%Y-%m-%d")
+    end_dt = datetime.strptime(domain_end, "%Y-%m-%d")
+    span_days = (end_dt - start_dt).days or 1
+
+    html = (
+        f'<div style="font-size:0.7rem;color:#888;display:flex;justify-content:space-between;margin-bottom:4px;">'
+        f'<span>{domain_start}</span><span>Today</span></div>'
+    )
+    for label, rows, color in tracks:
+        lanes = {}
+        for r in rows:
+            lanes.setdefault(r["lane"], []).append(r)
+        html += f'<div style="font-size:0.75rem;font-weight:700;color:#999;margin-top:8px;">{label}</div>'
+        if not lanes:
+            html += '<div style="font-size:0.72rem;color:#666;font-style:italic;">Nothing logged.</div>'
+        for lane_name, items in lanes.items():
+            html += (
+                '<div style="display:flex;align-items:center;gap:6px;margin:3px 0;">'
+                f'<span style="font-size:0.65rem;color:#999;width:64px;flex-shrink:0;overflow:hidden;'
+                f'text-overflow:ellipsis;white-space:nowrap;">{lane_name}</span>'
+                '<div style="position:relative;flex:1;height:22px;background:rgba(255,255,255,0.06);border-radius:4px;">'
+            )
+            for it in items:
+                s_dt = datetime.strptime(it["start"], "%Y-%m-%d")
+                e_dt = datetime.strptime(it["end"], "%Y-%m-%d") if it["end"] else end_dt
+                left_pct = max(0.0, (s_dt - start_dt).days / span_days * 100)
+                width_pct = max(2.0, (e_dt - s_dt).days / span_days * 100)
+                ongoing = not it["end"]
+                border = "border-right:2px dashed rgba(255,255,255,0.8);" if ongoing else ""
+                detail_short = (it["detail"][:22] + "…") if len(it["detail"]) > 22 else it["detail"]
+                html += (
+                    f'<div title="{it["detail"]} ({it["start"]} – {it["end"] or "ongoing"})" '
+                    f'style="position:absolute; left:{left_pct}%; width:{width_pct}%; top:1px; bottom:1px; '
+                    f'background:{color}; opacity:0.88; border-radius:4px; {border} '
+                    f'display:flex; align-items:center; padding-left:5px; overflow:hidden;">'
+                    f'<span style="font-size:0.62rem; color:white; white-space:nowrap; font-weight:600;">{detail_short}</span></div>'
+                )
+            html += "</div></div>"
+    html += (
+        '<div style="font-size:0.65rem;color:#777;margin-top:6px;">Dashed edge = still active.</div>'
+    )
+    st.markdown(html, unsafe_allow_html=True)
+
+
+def home_page():
+    # Weather & pasture — real live data (Open-Meteo, free, no key)
     with st.container(border=True):
-        st.subheader("Horses")
-        animals = db.get_animals()
-        cols = st.columns(3)
-        for i, a in enumerate(animals):
-            with cols[i % 3]:
+        st.subheader("🌤️ Weather & Pasture")
+        cond = db.fetch_live_conditions()
+
+        if cond is None:
+            st.error("Couldn't reach the weather service right now — showing nothing rather than stale/fake data. Try refreshing in a bit.")
+        else:
+            # Compact "widget" row: big current temp + icon, then small stat chips
+            wc1, wc2 = st.columns([1, 3])
+            with wc1:
+                temp_str = f'{cond["temp_f"]:.0f}°F' if cond.get("temp_f") is not None else "—"
                 st.markdown(
-                    f'<div style="background:{a["color"]}; color:white; border-radius:10px; padding:10px; '
-                    f'text-align:center; font-weight:700; margin-bottom:8px;">{a["name"]}</div>',
+                    f'<div style="text-align:center;">'
+                    f'<div style="font-size:2.5rem; line-height:1;">{cond.get("icon","🌡️")}</div>'
+                    f'<div style="font-size:1.8rem; font-weight:700;">{temp_str}</div>'
+                    f'</div>',
                     unsafe_allow_html=True,
                 )
-                if st.button("Open", key=f"open_{a['id']}", width='stretch'):
-                    st.session_state.selected_animal = a["id"]
-                    st.session_state.view = "horse"
+            with wc2:
+                s1, s2, s3, s4 = st.columns(4)
+                hi = cond.get("today_high")
+                lo = cond.get("today_low")
+                s1.metric("High/Low", f'{hi:.0f}° / {lo:.0f}°' if hi is not None and lo is not None else "—")
+                s2.metric("Humidity", f'{cond["humidity_pct"]:.0f}%' if cond.get("humidity_pct") is not None else "—")
+                s3.metric("AQI", f'{cond["aqi"]:.0f}' if cond.get("aqi") is not None else "—")
+                pollen_str = f'{cond["pollen_dominant"]}' if cond.get("pollen_dominant") else "—"
+                s4.metric("Pollen", pollen_str)
+            st.caption(
+                f"Live from Open-Meteo for your farm's set location. Pollen shown is the highest of grass/birch/alder/ragweed "
+                f"({cond['pollen_dominant']} at {cond['pollen_value']:.1f} grains/m³)." if cond.get("pollen_dominant") else
+                "Live from Open-Meteo for your farm's set location. Pollen data unavailable for this location right now."
+            )
+
+            # Fructan risk — real heuristic from last night's low + today's sun/dryness
+            risk = db.fructan_risk(cond)
+            if risk:
+                st.markdown(
+                    f'<div style="background:{risk["color"]}22; border:1px solid {risk["color"]}; border-radius:10px; padding:10px 14px; margin-top:8px;">'
+                    f'<span style="color:{risk["color"]}; font-weight:700;">🌾 Fructan Risk: {risk["level"]}</span><br>'
+                    f'<span style="font-size:0.85rem; color:#aaa;">Last night\'s low: {risk["night_low"]:.0f}°F'
+                    f'{" · Sunny today" if risk["sunny"] else ""}{" · Dry (little recent rain)" if risk["dry"] else ""}</span>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+                st.caption("Heuristic based on cool nights + sunny/dry days — a general heads-up, not a substitute for hay analysis or vet guidance.")
+
+        note_key = "editing_pasture_note"
+        pasture_note = db.get_setting("pasture_note", "")
+        st.markdown("**Pasture note**")
+        if not st.session_state.get(note_key):
+            st.warning(pasture_note if pasture_note else "Nothing noted.")
+            if st.button("✏️ Edit pasture note"):
+                st.session_state[note_key] = True
+                st.rerun()
+        else:
+            new_note = st.text_area("Pasture note", value=pasture_note, key="pasture_note_input")
+            c1, c2 = st.columns(2)
+            with c1:
+                if st.button("Save", key="save_pasture_note"):
+                    db.set_setting("pasture_note", new_note)
+                    st.session_state[note_key] = False
                     st.rerun()
+            with c2:
+                if st.button("Cancel", key="cancel_pasture_note"):
+                    st.session_state[note_key] = False
+                    st.rerun()
+
+        if st.session_state.role == "owner":
+            with st.expander("📍 Farm location (for live weather accuracy)"):
+                cur_lat, cur_lon = db.get_farm_location()
+                st.caption("Defaults to an approximate location — set this to your farm's actual coordinates for accurate local weather/AQI/pollen.")
+                loc_lat = st.number_input("Latitude", value=cur_lat, format="%.4f", key="farm_lat_input")
+                loc_lon = st.number_input("Longitude", value=cur_lon, format="%.4f", key="farm_lon_input")
+                if st.button("Save location", key="save_farm_location"):
+                    db.set_farm_location(loc_lat, loc_lon)
+                    st.success("Saved — refresh to see updated conditions.")
 
     # Meds due
     with st.container(border=True):
@@ -356,33 +608,63 @@ def home_page():
             )
         st.caption("Manage these schedules from a horse's Owner Area.")
 
-    # Weather & pasture
+    # Staff whiteboard — editable by anyone
     with st.container(border=True):
-        st.subheader("🌤️ Weather & Pasture")
-        env = db.get_latest_env()
-        if env:
-            c1, c2 = st.columns(2)
-            c1.metric("High Temp", f'{env["high_temp"]:.0f}°F')
-            c2.metric("AQI", f'{env["aqi"]:.0f}')
-        st.caption("Sample conditions for now — a live weather feed needs its own API integration.")
-        note_key = "editing_pasture_note"
-        pasture_note = db.get_setting("pasture_note", "")
-        if not st.session_state.get(note_key):
-            st.warning(pasture_note if pasture_note else "Nothing noted.")
-            if st.button("✏️ Edit pasture note"):
-                st.session_state[note_key] = True
+        st.subheader("📋 Staff Note")
+        current = db.get_setting("staff_note", "")
+        edit_key = "editing_staff_note"
+        if not st.session_state.get(edit_key):
+            st.write(current if current else "_Nothing posted — tap Edit to leave a note._")
+            if st.button("✏️ Edit", key="edit_staff_note_btn"):
+                st.session_state[edit_key] = True
                 st.rerun()
         else:
-            new_note = st.text_area("Pasture note", value=pasture_note, key="pasture_note_input")
+            new_note = st.text_area("Note for whoever's in the barn", value=current, key="staff_note_input")
             c1, c2 = st.columns(2)
             with c1:
-                if st.button("Save", key="save_pasture_note"):
-                    db.set_setting("pasture_note", new_note)
-                    st.session_state[note_key] = False
+                if st.button("Save", key="save_staff_note"):
+                    db.set_setting("staff_note", new_note)
+                    st.session_state[edit_key] = False
                     st.rerun()
             with c2:
-                if st.button("Cancel", key="cancel_pasture_note"):
-                    st.session_state[note_key] = False
+                if st.button("Cancel", key="cancel_staff_note"):
+                    st.session_state[edit_key] = False
+                    st.rerun()
+
+    # Voice log & Quick log — side by side
+    vcol, qcol = st.columns(2)
+    with vcol:
+        voice_log_section()
+    with qcol:
+        with st.expander("➕ Quick log"):
+            quick_add_form(key_prefix="home")
+
+    # Calendar — all horses, real month grid with colored dots
+    with st.container(border=True):
+        st.subheader("📅 Calendar — All Horses")
+        all_entries = db.get_entries()
+        month_calendar_widget("home", all_entries)
+
+    # Horse links
+    with st.container(border=True):
+        st.subheader("Horses")
+        animals = db.get_animals()
+        # Style each horse's button with its own color, keyed via Streamlit's
+        # st-key-<key> class so the whole chip is one tappable target.
+        style_rules = "".join(
+            f'div[class*="st-key-open_{a["id"]}"] button {{ '
+            f'background-color:{a["color"]} !important; color:white !important; '
+            f'border:none !important; font-weight:700 !important; }}\n'
+            for a in animals
+        )
+        st.markdown(f"<style>{style_rules}</style>", unsafe_allow_html=True)
+
+        cols = st.columns(3)
+        for i, a in enumerate(animals):
+            with cols[i % 3]:
+                if st.button(a["name"], key=f"open_{a['id']}", width='stretch'):
+                    st.session_state.selected_animal = a["id"]
+                    st.session_state.view = "horse"
                     st.rerun()
 
     # Search
@@ -396,33 +678,6 @@ def home_page():
             for e in results:
                 render_entry_row(e, show_animal=True, key_prefix="search")
 
-    # Calendar — all horses
-    with st.container(border=True):
-        st.subheader("📅 Calendar — All Horses")
-        all_entries = db.get_entries()
-        if all_entries:
-            df = pd.DataFrame(all_entries)
-            df["date"] = pd.to_datetime(df["date"])
-            counts = df.groupby([df["date"].dt.date, "animal_name"]).size().reset_index(name="count")
-            picked_date = st.date_input("Jump to a date", value=date.today(), key="home_cal_date")
-            day_entries = [e for e in all_entries if e["date"] == picked_date.isoformat()]
-            if day_entries:
-                for e in day_entries:
-                    render_entry_row(e, show_animal=True, key_prefix="homecal")
-            else:
-                st.caption("Nothing logged this day.")
-            with st.expander("This month's activity by horse"):
-                month_df = df[(df["date"].dt.month == picked_date.month) & (df["date"].dt.year == picked_date.year)]
-                if not month_df.empty:
-                    fig = px.histogram(month_df, x=month_df["date"].dt.day, color="animal_name",
-                                        labels={"x": "Day of month"})
-                    fig.update_layout(height=280, margin=dict(l=10, r=10, t=10, b=10))
-                    st.plotly_chart(fig, width='stretch')
-                else:
-                    st.caption("No entries this month.")
-        else:
-            st.caption("Nothing logged yet.")
-
 
 # ---------------------------------------------------------------------------
 # Horse page
@@ -434,7 +689,15 @@ def horse_page(animal_id):
         return
     color = animal["color"]
 
-    # Banner
+    # Fetch once, shared by several sections below
+    med_courses = db.get_med_courses(animal_id)
+    feed_history = db.get_feed_history(animal_id)
+    hay_batches = db.get_hay_batches(animal_id)
+    weight_logs = db.get_weight_logs(animal_id)
+    insulin_logs = db.get_lab_results(animal_id, "Insulin")
+    env_logs = db.get_env_logs()
+
+    # ---- Banner + custom note (from Passport) ----
     st.markdown(
         f'<div style="background:{color}; border-radius:14px; padding:18px; color:white; margin-bottom:14px;">'
         f'<h2 style="margin:0; color:white;">{animal["name"]}</h2>'
@@ -461,52 +724,17 @@ def horse_page(animal_id):
                 st.session_state[note_key] = False
                 st.rerun()
 
-    # ---- Quick Add ----
-    with st.container(border=True):
-        st.subheader("➕ Quick Add")
-        all_animals = db.get_animals()
-        names = [a["name"] for a in all_animals]
-        types = [t["name"] for t in db.get_activity_types()]
-
-        qa_animals = st.multiselect("Horses", names, default=[animal["name"]], key=f"qa_animals_{animal_id}")
-        qa_dates = st.text_input(
-            "Dates (comma-separated if more than one)",
-            value=TODAY, key=f"qa_dates_{animal_id}",
-            help="e.g. 2026-07-21, 2026-07-22",
-        )
-        qa_type = st.selectbox("Type", types, key=f"qa_type_{animal_id}")
-        qa_details = st.text_area("What happened?", key=f"qa_details_{animal_id}", height=80)
-        st.caption("💡 Tip: tap the mic on your phone's keyboard to dictate this.")
-
-        qa_drug, qa_dose = "", ""
-        if qa_type == "Treatment":
-            catalog_meds = [c["name"] for c in db.get_catalog("Medication")]
-            qa_drug = st.selectbox("Drug (starts a new Medication timeline band)", [""] + catalog_meds, key=f"qa_drug_{animal_id}")
-            qa_dose = st.text_input("Dose", key=f"qa_dose_{animal_id}")
-
-        qa_file = st.file_uploader("Attach a photo/video/file", key=f"qa_file_{animal_id}", type=None)
-
-        if st.button("Save entry", key=f"qa_save_{animal_id}", type="primary"):
-            if not qa_details.strip() or not qa_animals:
-                st.error("Pick at least one horse and enter what happened.")
-            else:
-                attachment_path = save_upload(qa_file, "entries") if qa_file else ""
-                dates_list = [d.strip() for d in qa_dates.split(",") if d.strip()]
-                name_to_id = {a["name"]: a["id"] for a in all_animals}
-                for nm in qa_animals:
-                    for d_str in dates_list:
-                        db.add_entry(name_to_id[nm], d_str, qa_type, qa_details, attachment=attachment_path or "", created_by=st.session_state.role)
-                        if qa_type == "Treatment" and qa_drug and nm == animal["name"]:
-                            db.change_medication(animal_id, qa_drug, qa_dose, d_str)
-                st.success("Saved.")
-                st.rerun()
+    # ---- Quick add / Voice add — collapsed, side by side, not full-screen ----
+    vcol, qcol = st.columns(2)
+    with vcol:
+        voice_log_section()
+    with qcol:
+        with st.expander("➕ Quick add"):
+            quick_add_form(key_prefix=str(animal_id), default_animal_name=animal["name"])
 
     # ---- Feed & Medication Schedule ----
     with st.container(border=True):
         st.subheader("🥣 Feed & Medication Schedule")
-        med_courses = db.get_med_courses(animal_id)
-        feed_history = db.get_feed_history(animal_id)
-        hay_batches = db.get_hay_batches(animal_id)
 
         def current_lane(rows, lane):
             matches = [r for r in rows if r["lane"] == lane]
@@ -526,7 +754,7 @@ def horse_page(animal_id):
             with fc1:
                 feed_lane = st.text_input("Lane (existing or new)", value=feed_lanes_existing[0], key=f"feed_lane_{animal_id}")
             with fc2:
-                feed_date = st.date_input("Effective date", value=date.today(), key=f"feed_date_{animal_id}")
+                feed_date = st.date_input("Effective date", value=today_local(), key=f"feed_date_{animal_id}")
             catalog_feed = [c["name"] for c in db.get_catalog("Feed") + db.get_catalog("Supplement")]
             feed_item = st.selectbox("Feed/supplement", [""] + catalog_feed, key=f"feed_item_{animal_id}")
             feed_amount = st.text_input("Amount", key=f"feed_amount_{animal_id}")
@@ -547,7 +775,7 @@ def horse_page(animal_id):
             with hc1:
                 hay_lane = st.text_input("Lane (existing or new)", value=hay_lanes_existing[0], key=f"hay_lane_{animal_id}")
             with hc2:
-                hay_date = st.date_input("Effective date", value=date.today(), key=f"hay_date_{animal_id}")
+                hay_date = st.date_input("Effective date", value=today_local(), key=f"hay_date_{animal_id}")
             catalog_hay = [c["name"] for c in db.get_catalog("Hay")]
             hay_item = st.selectbox("Hay batch", [""] + catalog_hay, key=f"hay_item_{animal_id}")
             if st.button("Save hay change", key=f"hay_save_{animal_id}"):
@@ -560,12 +788,156 @@ def horse_page(animal_id):
             cur = current_lane(hay_batches, lane)
             st.markdown(f'{chip(lane, "#22C55E")} {cur["detail"] if cur else ""}', unsafe_allow_html=True)
 
+    # ---- Calendar (this horse) — dots colored by entry TYPE ----
+    with st.container(border=True):
+        st.subheader("📅 Calendar")
+        month_calendar_widget(f"horse{animal_id}", db.get_entries(animal_id), color_by="type", show_animal=False)
+
+    # ---- Passport — compact key details, tap in for full sections ----
+    with st.container(border=True):
+        st.subheader("🪪 Passport")
+        age = age_years(animal["dob"])
+        pc1, pc2, pc3, pc4 = st.columns(4)
+        pc1.metric("Breed", animal["breed"] or "—")
+        pc2.metric("Age", f"{age} yrs" if age is not None else "—")
+        pc3.metric("Height", animal["height"] or "—")
+        first_condition = animal["conditions"].split(",")[0].strip() if animal["conditions"] else "—"
+        pc4.metric("Conditions", first_condition)
+
+        with st.expander("View full Passport"):
+            tab_profile, tab_remarks, tab_tack = st.tabs(["Profile", "Remarks", "Tack"])
+
+            with tab_profile:
+                edit_key = f"editing_passport_{animal_id}"
+                if not st.session_state.get(edit_key):
+                    c1, c2, c3 = st.columns(3)
+                    c1.markdown(f"**Breed**\n\n{animal['breed'] or '_Not set_'}")
+                    c2.markdown(f"**DOB**\n\n{animal['dob'] or '_Not set_'}")
+                    c3.markdown(f"**Height**\n\n{animal['height'] or '_Not set_'}")
+                    c1.markdown(f"**Discipline**\n\n{animal['discipline'] or '_Not set_'}")
+                    c2.markdown(f"**Tack**\n\n{animal['tack'] or '_Not set_'}")
+                    c3.markdown(f"**Conditions**\n\n{animal['conditions'] or '_Not set_'}")
+                    if st.button("✏️ Edit Passport", key=f"edit_passport_btn_{animal_id}"):
+                        st.session_state[edit_key] = True
+                        st.rerun()
+                else:
+                    breed = st.text_input("Breed", value=animal["breed"], key=f"pp_breed_{animal_id}")
+                    dob = st.text_input("DOB (YYYY-MM-DD)", value=animal["dob"], key=f"pp_dob_{animal_id}")
+                    height = st.text_input("Height", value=animal["height"], key=f"pp_height_{animal_id}")
+                    discipline = st.text_input("Discipline", value=animal["discipline"], key=f"pp_discipline_{animal_id}")
+                    tack = st.text_input("Tack", value=animal["tack"], key=f"pp_tack_{animal_id}")
+                    conditions = st.text_input("Conditions (comma-separated)", value=animal["conditions"], key=f"pp_conditions_{animal_id}")
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        if st.button("Save Passport", key=f"pp_save_{animal_id}"):
+                            db.update_animal_profile(animal_id, breed=breed, dob=dob, height=height,
+                                                      discipline=discipline, tack=tack, conditions=conditions)
+                            st.session_state[edit_key] = False
+                            st.rerun()
+                    with c2:
+                        if st.button("Cancel", key=f"pp_cancel_{animal_id}"):
+                            st.session_state[edit_key] = False
+                            st.rerun()
+
+            with tab_remarks:
+                remarks_edit_key = f"editing_remarks_{animal_id}"
+                if not st.session_state.get(remarks_edit_key):
+                    st.markdown(animal["remarks"] or "_Nothing noted — handling notes, quirks, care reminders go here._")
+                    if st.button("✏️ Edit Remarks", key=f"edit_remarks_btn_{animal_id}"):
+                        st.session_state[remarks_edit_key] = True
+                        st.rerun()
+                else:
+                    remarks = st.text_area("Remarks", value=animal["remarks"], key=f"pp_remarks_{animal_id}")
+                    rc1, rc2 = st.columns(2)
+                    with rc1:
+                        if st.button("Save", key=f"remarks_save_{animal_id}"):
+                            db.update_animal_profile(animal_id, remarks=remarks)
+                            st.session_state[remarks_edit_key] = False
+                            st.rerun()
+                    with rc2:
+                        if st.button("Cancel", key=f"remarks_cancel_{animal_id}"):
+                            st.session_state[remarks_edit_key] = False
+                            st.rerun()
+
+            with tab_tack:
+                tack_items = db.get_tack_items(animal_id)
+                for t in tack_items:
+                    tc1, tc2 = st.columns([4, 1])
+                    with tc1:
+                        st.write(f"**{t['name']}**")
+                        if t["notes"]:
+                            st.caption(t["notes"])
+                        for img in t["images"]:
+                            full = upload_full_path(img)
+                            if os.path.exists(full):
+                                st.image(full, width=100)
+                    with tc2:
+                        if st.button("🗑️", key=f"tack_del_{t['id']}"):
+                            db.delete_tack_item(t["id"])
+                            st.rerun()
+                with st.expander("Add tack item"):
+                    tack_name = st.text_input("Item name", key=f"tack_name_{animal_id}")
+                    tack_notes = st.text_area("Notes", key=f"tack_notes_{animal_id}", height=60)
+                    tack_files = st.file_uploader("Photos", key=f"tack_files_{animal_id}", accept_multiple_files=True)
+                    if st.button("Add", key=f"tack_add_{animal_id}"):
+                        if tack_name.strip():
+                            paths = [save_upload(f, "tack") for f in (tack_files or [])]
+                            db.add_tack_item(animal_id, tack_name, tack_notes, paths)
+                            st.rerun()
+
+    # ---- AI summary of health/status ----
+    with st.container(border=True):
+        st.subheader("✨ AI Summary")
+        ai1, ai2 = st.columns(2)
+        with ai1:
+            if st.button("🩺 Health summary", key=f"health_summary_{animal_id}"):
+                payload = {
+                    "animal": animal,
+                    "recent_entries": db.get_entries(animal_id)[:15],
+                    "latest_weight": weight_logs[-1] if weight_logs else None,
+                    "latest_insulin": insulin_logs[-1] if insulin_logs else None,
+                    "active_medications": [m for m in med_courses if not m["end"]],
+                }
+                import json as _json
+                prompt = (
+                    "You are a barn manager's assistant. Given this horse's profile and recent log data (JSON below), "
+                    "write a short, plain-language current health/status summary — 2-4 sentences, no headers, no bullet points. "
+                    "Mention anything notable (ongoing conditions, active medications, recent symptoms), but don't speculate "
+                    "beyond what the data shows.\n\n" + _json.dumps(payload, default=str)
+                )
+                text, err = call_claude(prompt)
+                if err:
+                    st.error(err)
+                else:
+                    st.markdown(text)
+        with ai2:
+            if st.button("📊 Analyze trends", key=f"analyze_{animal_id}"):
+                payload = {
+                    "animal": animal,
+                    "entries": db.get_entries(animal_id)[:30],
+                    "weight_logs": weight_logs,
+                    "insulin_logs": insulin_logs,
+                    "med_courses": med_courses,
+                    "feed_history": feed_history,
+                    "hay_batches": hay_batches,
+                }
+                import json as _json
+                prompt = (
+                    "You are a careful veterinary data analyst. Given this horse's log data (JSON below), "
+                    "identify the most likely correlations between medication dose changes, hay/feed batch "
+                    "changes, and the lab/weight trends. Call out effectiveness of treatments where the data "
+                    "supports it, and flag anything where the data is ambiguous. Keep it to 4-6 short bullets, "
+                    "plain language, no headers.\n\n" + _json.dumps(payload, default=str)
+                )
+                text, err = call_claude(prompt)
+                if err:
+                    st.error(err)
+                else:
+                    st.markdown(text)
+
     # ---- Trend chart ----
     with st.container(border=True):
         st.subheader("📈 Trend")
-        weight_logs = db.get_weight_logs(animal_id)
-        insulin_logs = db.get_lab_results(animal_id, "Insulin")
-        env_logs = db.get_env_logs()
 
         metric_options = ["Weight", "Insulin", "High Temp", "AQI"]
         chosen_metrics = st.multiselect("Compare", metric_options, default=["Weight"], key=f"trend_metrics_{animal_id}")
@@ -575,130 +947,50 @@ def horse_page(animal_id):
         fig = go.Figure()
         if "Weight" in chosen_metrics and weight_logs:
             df = pd.DataFrame(weight_logs)
-            fig.add_trace(go.Scatter(x=df["date"], y=df["weight"], name="Weight (lb)", mode="lines+markers", line=dict(color=color)))
+            fig.add_trace(go.Scatter(x=df["date"], y=df["weight"], name="Weight (lb)", mode="lines+markers",
+                                      line=dict(color=color, width=3), marker=dict(size=7)))
         if "Insulin" in chosen_metrics and insulin_logs:
             df = pd.DataFrame(insulin_logs)
-            fig.add_trace(go.Scatter(x=df["date"], y=df["value"], name="Insulin (uIU/mL)", mode="lines+markers", yaxis="y2", line=dict(color="#F43F5E")))
+            fig.add_trace(go.Scatter(x=df["date"], y=df["value"], name="Insulin (uIU/mL)", mode="lines+markers",
+                                      yaxis="y2", line=dict(color="#F43F5E", width=3), marker=dict(size=7)))
         if "High Temp" in chosen_metrics and env_logs:
             df = pd.DataFrame(env_logs)
-            fig.add_trace(go.Scatter(x=df["date"], y=df["high_temp"], name="High Temp (°F)", mode="lines", yaxis="y3", line=dict(color="#F59E0B")))
+            fig.add_trace(go.Scatter(x=df["date"], y=df["high_temp"], name="High Temp (°F)", mode="lines",
+                                      yaxis="y3", line=dict(color="#F59E0B", width=2, dash="dot")))
         if "AQI" in chosen_metrics and env_logs:
             df = pd.DataFrame(env_logs)
-            fig.add_trace(go.Scatter(x=df["date"], y=df["aqi"], name="AQI", mode="lines", yaxis="y4", line=dict(color="#8B5CF6")))
+            fig.add_trace(go.Scatter(x=df["date"], y=df["aqi"], name="AQI", mode="lines",
+                                      yaxis="y4", line=dict(color="#8B5CF6", width=2, dash="dot")))
 
         band_defs = []
         if "Medication" in chosen_bands:
-            band_defs.append((med_courses, "rgba(245,158,11,0.18)"))
+            band_defs.append((med_courses, "rgba(245,158,11,0.16)"))
         if "Feed" in chosen_bands:
-            band_defs.append((feed_history, "rgba(75,85,99,0.14)"))
+            band_defs.append((feed_history, "rgba(75,85,99,0.12)"))
         if "Hay" in chosen_bands:
-            band_defs.append((hay_batches, "rgba(34,197,94,0.18)"))
+            band_defs.append((hay_batches, "rgba(34,197,94,0.16)"))
         for rows, fillcolor in band_defs:
             for r in rows:
                 fig.add_vrect(x0=r["start"], x1=r["end"] or TODAY, fillcolor=fillcolor, line_width=0)
 
         fig.update_layout(
             height=380, margin=dict(l=10, r=10, t=10, b=10),
-            xaxis=dict(rangeslider=dict(visible=True), type="date"),
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            font=dict(family="sans-serif", size=12),
+            hovermode="x unified",
+            xaxis=dict(rangeslider=dict(visible=True, thickness=0.08), type="date", gridcolor="rgba(128,128,128,0.15)"),
+            yaxis=dict(gridcolor="rgba(128,128,128,0.15)"),
             yaxis2=dict(overlaying="y", side="right", showgrid=False),
             yaxis3=dict(overlaying="y", side="right", showgrid=False, position=0.97),
             yaxis4=dict(overlaying="y", side="right", showgrid=False, position=0.94),
-            legend=dict(orientation="h", y=-0.2),
+            legend=dict(orientation="h", y=-0.25),
         )
-        st.plotly_chart(fig, width='stretch')
+        st.plotly_chart(fig, width='stretch', config={"displayModeBar": False})
 
-    # ---- Passport ----
-    with st.container(border=True):
-        st.subheader("🪪 Passport")
-        edit_key = f"editing_passport_{animal_id}"
-        if not st.session_state.get(edit_key):
-            c1, c2, c3 = st.columns(3)
-            c1.markdown(f"**Breed**\n\n{animal['breed'] or '_Not set_'}")
-            c2.markdown(f"**DOB**\n\n{animal['dob'] or '_Not set_'}")
-            c3.markdown(f"**Height**\n\n{animal['height'] or '_Not set_'}")
-            c1.markdown(f"**Discipline**\n\n{animal['discipline'] or '_Not set_'}")
-            c2.markdown(f"**Tack**\n\n{animal['tack'] or '_Not set_'}")
-            c3.markdown(f"**Conditions**\n\n{animal['conditions'] or '_Not set_'}")
-            st.markdown(f"**Remarks (standing notes)**\n\n{animal['remarks'] or '_Nothing noted._'}")
-            if st.button("✏️ Edit Passport", key=f"edit_passport_btn_{animal_id}"):
-                st.session_state[edit_key] = True
-                st.rerun()
-        else:
-            breed = st.text_input("Breed", value=animal["breed"], key=f"pp_breed_{animal_id}")
-            dob = st.text_input("DOB (YYYY-MM-DD)", value=animal["dob"], key=f"pp_dob_{animal_id}")
-            height = st.text_input("Height", value=animal["height"], key=f"pp_height_{animal_id}")
-            discipline = st.text_input("Discipline", value=animal["discipline"], key=f"pp_discipline_{animal_id}")
-            tack = st.text_input("Tack", value=animal["tack"], key=f"pp_tack_{animal_id}")
-            conditions = st.text_input("Conditions (comma-separated)", value=animal["conditions"], key=f"pp_conditions_{animal_id}")
-            remarks = st.text_area("Remarks", value=animal["remarks"], key=f"pp_remarks_{animal_id}")
-            c1, c2 = st.columns(2)
-            with c1:
-                if st.button("Save Passport", key=f"pp_save_{animal_id}"):
-                    db.update_animal_profile(animal_id, breed=breed, dob=dob, height=height,
-                                              discipline=discipline, tack=tack, conditions=conditions, remarks=remarks)
-                    st.session_state[edit_key] = False
-                    st.rerun()
-            with c2:
-                if st.button("Cancel", key=f"pp_cancel_{animal_id}"):
-                    st.session_state[edit_key] = False
-                    st.rerun()
-
-        st.markdown("---")
-        st.markdown("**Tack**")
-        tack_items = db.get_tack_items(animal_id)
-        for t in tack_items:
-            tc1, tc2 = st.columns([4, 1])
-            with tc1:
-                st.write(f"**{t['name']}**")
-                if t["notes"]:
-                    st.caption(t["notes"])
-                for img in t["images"]:
-                    full = upload_full_path(img)
-                    if os.path.exists(full):
-                        st.image(full, width=100)
-            with tc2:
-                if st.button("🗑️", key=f"tack_del_{t['id']}"):
-                    db.delete_tack_item(t["id"])
-                    st.rerun()
-        with st.expander("Add tack item"):
-            tack_name = st.text_input("Item name", key=f"tack_name_{animal_id}")
-            tack_notes = st.text_area("Notes", key=f"tack_notes_{animal_id}", height=60)
-            tack_files = st.file_uploader("Photos", key=f"tack_files_{animal_id}", accept_multiple_files=True)
-            if st.button("Add", key=f"tack_add_{animal_id}"):
-                if tack_name.strip():
-                    paths = [save_upload(f, "tack") for f in (tack_files or [])]
-                    db.add_tack_item(animal_id, tack_name, tack_notes, paths)
-                    st.rerun()
-
-    # ---- Timeline ----
+    # ---- Timeline — mobile-friendly HTML bars, not a cramped Plotly Gantt ----
     with st.container(border=True):
         st.subheader("📊 Timeline")
-        rows = []
-        for r in med_courses:
-            rows.append(dict(Task=f"Med: {r['lane']}", Start=r["start"], Finish=r["end"] or TODAY, Detail=r["detail"], Track="Medication"))
-        for r in feed_history:
-            rows.append(dict(Task=f"Feed: {r['lane']}", Start=r["start"], Finish=r["end"] or TODAY, Detail=r["detail"], Track="Feed"))
-        for r in hay_batches:
-            rows.append(dict(Task=f"Hay: {r['lane']}", Start=r["start"], Finish=r["end"] or TODAY, Detail=r["detail"], Track="Hay"))
-        if rows:
-            tdf = pd.DataFrame(rows)
-            fig2 = px.timeline(tdf, x_start="Start", x_end="Finish", y="Task", color="Track", hover_data=["Detail"])
-            fig2.update_yaxes(autorange="reversed")
-            fig2.update_layout(height=260, margin=dict(l=10, r=10, t=10, b=10))
-            st.plotly_chart(fig2, width='stretch')
-        else:
-            st.caption("Nothing on the timeline yet.")
-
-    # ---- Calendar (this horse) ----
-    with st.container(border=True):
-        st.subheader("📅 Calendar")
-        cal_date = st.date_input("Jump to a date", value=date.today(), key=f"cal_date_{animal_id}")
-        day_entries = [e for e in db.get_entries(animal_id) if e["date"] == cal_date.isoformat()]
-        if day_entries:
-            for e in day_entries:
-                render_entry_row(e, key_prefix="horsecal")
-        else:
-            st.caption("Nothing logged this day.")
+        render_timeline_html(med_courses, feed_history, hay_batches)
 
     # ---- Owner Area ----
     if st.session_state.role == "owner":
@@ -756,7 +1048,7 @@ def horse_page(animal_id):
                     st.rerun()
             st_animal = st.selectbox("Horse", [a["name"] for a in db.get_animals()], key=f"st_animal_{animal_id}")
             st_drug = st.text_input("Drug", key=f"st_drug_{animal_id}")
-            st_start = st.date_input("Start", value=date.today(), key=f"st_start_{animal_id}")
+            st_start = st.date_input("Start", value=today_local(), key=f"st_start_{animal_id}")
             st_days = st.number_input("Duration (days)", min_value=1, value=14, key=f"st_days_{animal_id}")
             st_notes = st.text_input("Notes", key=f"st_notes_{animal_id}")
             if st.button("Add short-term med", key=f"st_add_{animal_id}"):
@@ -776,40 +1068,13 @@ def horse_page(animal_id):
             rc_animal = st.selectbox("Horse", [a["name"] for a in db.get_animals()], key=f"rc_animal_{animal_id}")
             rc_drug = st.text_input("Drug", key=f"rc_drug_{animal_id}")
             rc_interval = st.number_input("Every N days", min_value=1, value=14, key=f"rc_interval_{animal_id}")
-            rc_anchor = st.date_input("Anchor date", value=date.today(), key=f"rc_anchor_{animal_id}")
+            rc_anchor = st.date_input("Anchor date", value=today_local(), key=f"rc_anchor_{animal_id}")
             rc_notes = st.text_input("Notes", key=f"rc_notes_{animal_id}")
             if st.button("Add recurring med", key=f"rc_add_{animal_id}"):
                 if rc_drug.strip():
                     aid = next(a["id"] for a in db.get_animals() if a["name"] == rc_animal)
                     db.add_recurring_med(aid, rc_drug, int(rc_interval), rc_anchor.isoformat(), rc_notes)
                     st.rerun()
-
-    # ---- AI Analysis ----
-    with st.container(border=True):
-        st.subheader("✨ What's driving this?")
-        if st.button("Analyze trends", key=f"analyze_{animal_id}"):
-            payload = {
-                "animal": animal,
-                "entries": db.get_entries(animal_id)[:30],
-                "weight_logs": weight_logs,
-                "insulin_logs": insulin_logs,
-                "med_courses": med_courses,
-                "feed_history": feed_history,
-                "hay_batches": hay_batches,
-            }
-            import json as _json
-            prompt = (
-                "You are a careful veterinary data analyst. Given this horse's log data (JSON below), "
-                "identify the most likely correlations between medication dose changes, hay/feed batch "
-                "changes, and the lab/weight trends. Call out effectiveness of treatments where the data "
-                "supports it, and flag anything where the data is ambiguous. Keep it to 4-6 short bullets, "
-                "plain language, no headers.\n\n" + _json.dumps(payload, default=str)
-            )
-            text, err = call_claude(prompt)
-            if err:
-                st.error(err)
-            else:
-                st.markdown(text)
 
     # ---- Log ----
     with st.container(border=True):

@@ -7,6 +7,7 @@ import sqlite3
 import os
 import json
 import hashlib
+import requests
 from datetime import date, datetime, timedelta
 from contextlib import contextmanager
 
@@ -167,116 +168,61 @@ def seed_if_empty():
         if count > 0:
             return
 
-        roster = [
-            ("Mickey", "#3B82F6"), ("Avelin", "#F97316"), ("Dahlia", "#FB7185"),
-            ("Qu", "#4B5563"), ("Stendahl", "#18181B"), ("Ulyssa", "#EC4899"),
-            ("Linka", "#22C55E"), ("Tammy", "#8B5E34"), ("Hugo", "#8B5CF6"),
-        ]
+        roster = [("Mickey", "#3B82F6"), ("Avelin", "#F97316"), ("Dahlia", "#FB7185"), ("Qu", "#4B5563"), ("Stendahl", "#18181B"), ("Ulyssa", "#EC4899"), ("Linka", "#22C55E"), ("Tammy", "#8B5E34"), ("Hugo", "#8B5CF6")]
         for i, (name, color) in enumerate(roster):
-            conn.execute(
-                "INSERT INTO animals (name, color, sort_order) VALUES (?,?,?)",
-                (name, color, i),
-            )
+            conn.execute("INSERT INTO animals (name, color, sort_order) VALUES (?,?,?)", (name, color, i))
 
         mickey_id = conn.execute("SELECT id FROM animals WHERE name='Mickey'").fetchone()["id"]
         tammy_id = conn.execute("SELECT id FROM animals WHERE name='Tammy'").fetchone()["id"]
         ulyssa_id = conn.execute("SELECT id FROM animals WHERE name='Ulyssa'").fetchone()["id"]
 
-        conn.execute(
-            """UPDATE animals SET breed=?, dob=?, height=?, discipline=?, tack=?, conditions=?, remarks=?, banner_note=?
-               WHERE id=?""",
-            (
-                "Fjord", "2011-05-14", "14.1 hh", "Trail / Companion",
-                "Wintec All-Purpose saddle, cob-size bridle",
-                "PPID (Cushing's), Insulin Dysregulation",
-                "Insulin-sensitive — avoid lush spring grass turnout. Watch for laminitis signs after any hay change.",
-                "Monitoring insulin response to the hay batch switch — recheck labs early August.",
-                mickey_id,
-            ),
-        )
+        profile_sql = "UPDATE animals SET breed=?, dob=?, height=?, discipline=?, tack=?, conditions=?, remarks=?, banner_note=? WHERE id=?"
+        profile_vals = ("Fjord", "2011-05-14", "14.1 hh", "Trail / Companion", "Wintec All-Purpose saddle, cob-size bridle", "PPID (Cushing's), Insulin Dysregulation", "Insulin-sensitive — avoid lush spring grass turnout. Watch for laminitis signs after any hay change.", "Monitoring insulin response to the hay batch switch — recheck labs early August.", mickey_id)
+        conn.execute(profile_sql, profile_vals)
 
-        entries = [
-            (mickey_id, "2026-01-08", "Labs/Imaging/Vitals", "ACTH 201 pg/mL, Insulin 214 uIU/mL — confirms PPID + IR", "Severe"),
-            (mickey_id, "2026-01-10", "Treatment", "Started Prascend 1 tab/day (pergolide)", "N/A"),
-            (mickey_id, "2026-01-12", "Feed Change", "Switched to SafeChoice Special Care (NSC ~10%)", "N/A"),
-            (mickey_id, "2026-02-15", "Symptom", "Slight improvement in coat, energy still low", "Mild"),
-            (mickey_id, "2026-03-01", "Treatment", "Prascend increased to 1.5 tabs/day — insulin still elevated", "N/A"),
-            (mickey_id, "2026-04-02", "Labs/Imaging/Vitals", "ACTH 142, Insulin 156 — trending down", "Moderate"),
-            (mickey_id, "2026-05-20", "Feed Change", "New hay batch delivered — untested, higher visual leaf ratio", "N/A"),
-            (mickey_id, "2026-06-01", "Labs/Imaging/Vitals", "ACTH 138, Insulin 205 — insulin bounced back up", "Moderate"),
-            (mickey_id, "2026-06-10", "Feed Change", "Hay analysis back: ESC+starch 14 (above target <10)", "N/A"),
-            (mickey_id, "2026-06-25", "Feed Change", "Switched back to prior low-NSC hay supplier batch", "N/A"),
-            (mickey_id, "2026-07-15", "Labs/Imaging/Vitals", "ACTH 121, Insulin 118 — best values yet", "Mild"),
-        ]
-        conn.executemany(
-            "INSERT INTO entries (animal_id, date, type, details, severity) VALUES (?,?,?,?,?)",
-            entries,
-        )
+        entries = [(mickey_id, "2026-01-08", "Labs/Imaging/Vitals", "ACTH 201 pg/mL, Insulin 214 uIU/mL — confirms PPID + IR", "Severe"), (mickey_id, "2026-01-10", "Treatment", "Started Prascend 1 tab/day (pergolide)", "N/A"), (mickey_id, "2026-01-12", "Feed Change", "Switched to SafeChoice Special Care (NSC ~10%)", "N/A"), (mickey_id, "2026-02-15", "Symptom", "Slight improvement in coat, energy still low", "Mild"), (mickey_id, "2026-03-01", "Treatment", "Prascend increased to 1.5 tabs/day — insulin still elevated", "N/A"), (mickey_id, "2026-04-02", "Labs/Imaging/Vitals", "ACTH 142, Insulin 156 — trending down", "Moderate"), (mickey_id, "2026-05-20", "Feed Change", "New hay batch delivered — untested, higher visual leaf ratio", "N/A"), (mickey_id, "2026-06-01", "Labs/Imaging/Vitals", "ACTH 138, Insulin 205 — insulin bounced back up", "Moderate"), (mickey_id, "2026-06-10", "Feed Change", "Hay analysis back: ESC+starch 14 (above target <10)", "N/A"), (mickey_id, "2026-06-25", "Feed Change", "Switched back to prior low-NSC hay supplier batch", "N/A"), (mickey_id, "2026-07-15", "Labs/Imaging/Vitals", "ACTH 121, Insulin 118 — best values yet", "Mild")]
+        conn.executemany("INSERT INTO entries (animal_id, date, type, details, severity) VALUES (?,?,?,?,?)", entries)
 
-        for d, w in [("2026-01-08", 1120), ("2026-02-15", 1104), ("2026-03-01", 1098),
-                     ("2026-04-02", 1085), ("2026-05-20", 1080), ("2026-06-01", 1092),
-                     ("2026-06-25", 1088), ("2026-07-15", 1071)]:
+        weight_data = [("2026-01-08", 1120), ("2026-02-15", 1104), ("2026-03-01", 1098), ("2026-04-02", 1085), ("2026-05-20", 1080), ("2026-06-01", 1092), ("2026-06-25", 1088), ("2026-07-15", 1071)]
+        for d, w in weight_data:
             conn.execute("INSERT INTO weight_logs (animal_id, date, weight) VALUES (?,?,?)", (mickey_id, d, w))
 
-        for d, v in [("2026-01-08", 214), ("2026-04-02", 156), ("2026-06-01", 205), ("2026-07-15", 118)]:
-            conn.execute("INSERT INTO lab_results (animal_id, date, test, value, unit) VALUES (?,?,?,?,?)",
-                         (mickey_id, d, "Insulin", v, "uIU/mL"))
+        insulin_data = [("2026-01-08", 214), ("2026-04-02", 156), ("2026-06-01", 205), ("2026-07-15", 118)]
+        for d, v in insulin_data:
+            conn.execute("INSERT INTO lab_results (animal_id, date, test, value, unit) VALUES (?,?,?,?,?)", (mickey_id, d, "Insulin", v, "uIU/mL"))
 
-        conn.execute("INSERT INTO med_courses (animal_id, lane, detail, start, end) VALUES (?,?,?,?,?)",
-                     (mickey_id, "Prascend", "1 tab/day", "2026-01-10", "2026-03-01"))
-        conn.execute("INSERT INTO med_courses (animal_id, lane, detail, start, end) VALUES (?,?,?,?,?)",
-                     (mickey_id, "Prascend", "1.5 tabs/day", "2026-03-01", None))
+        conn.execute("INSERT INTO med_courses (animal_id, lane, detail, start, end) VALUES (?,?,?,?,?)", (mickey_id, "Prascend", "1 tab/day", "2026-01-10", "2026-03-01"))
+        conn.execute("INSERT INTO med_courses (animal_id, lane, detail, start, end) VALUES (?,?,?,?,?)", (mickey_id, "Prascend", "1.5 tabs/day", "2026-03-01", None))
 
-        conn.execute("INSERT INTO feed_history (animal_id, lane, detail, start, end) VALUES (?,?,?,?,?)",
-                     (mickey_id, "Grain", "SafeChoice Special Care — 3 lb AM/PM", "2026-01-12", None))
+        conn.execute("INSERT INTO feed_history (animal_id, lane, detail, start, end) VALUES (?,?,?,?,?)", (mickey_id, "Grain", "SafeChoice Special Care — 3 lb AM/PM", "2026-01-12", None))
 
-        for lane_detail, s, e in [
-            ("SafeChoice batch A (low NSC)", "2026-01-12", "2026-05-20"),
-            ("Untested batch (ESC+starch 14)", "2026-05-20", "2026-06-25"),
-            ("Prior low-NSC batch", "2026-06-25", None),
-        ]:
-            conn.execute("INSERT INTO hay_batches (animal_id, lane, detail, start, end) VALUES (?,?,?,?,?)",
-                         (mickey_id, "Hay", lane_detail, s, e))
+        hay_data = [("SafeChoice batch A (low NSC)", "2026-01-12", "2026-05-20"), ("Untested batch (ESC+starch 14)", "2026-05-20", "2026-06-25"), ("Prior low-NSC batch", "2026-06-25", None)]
+        for lane_detail, s, e in hay_data:
+            conn.execute("INSERT INTO hay_batches (animal_id, lane, detail, start, end) VALUES (?,?,?,?,?)", (mickey_id, "Hay", lane_detail, s, e))
 
-        for d, t, a in [("2026-01-08", 18, 32), ("2026-02-15", 28, 40), ("2026-03-01", 38, 45),
-                        ("2026-04-02", 55, 38), ("2026-05-20", 72, 55), ("2026-06-01", 78, 62),
-                        ("2026-06-25", 88, 95), ("2026-07-15", 91, 110)]:
+        env_data = [("2026-01-08", 18, 32), ("2026-02-15", 28, 40), ("2026-03-01", 38, 45), ("2026-04-02", 55, 38), ("2026-05-20", 72, 55), ("2026-06-01", 78, 62), ("2026-06-25", 88, 95), ("2026-07-15", 91, 110)]
+        for d, t, a in env_data:
             conn.execute("INSERT INTO env_logs (date, high_temp, aqi) VALUES (?,?,?)", (d, t, a))
 
-        catalog = [
-            ("Feed", "SafeChoice Special Care"),
-            ("Medication", "Prascend"),
-            ("Hay", "SafeChoice batch A (low NSC)"),
-            ("Hay", "Untested batch (ESC+starch 14)"),
-            ("Hay", "Prior low-NSC batch"),
-        ]
+        catalog = [("Feed", "SafeChoice Special Care"), ("Medication", "Prascend"), ("Hay", "SafeChoice batch A (low NSC)"), ("Hay", "Untested batch (ESC+starch 14)"), ("Hay", "Prior low-NSC batch")]
         for cat, name in catalog:
             conn.execute("INSERT INTO catalog_items (category, name) VALUES (?,?)", (cat, name))
 
-        base_types = [
-            ("Treatment", "#F43F5E"), ("Labs/Imaging/Vitals", "#3B82F6"), ("Symptom", "#F97316"),
-            ("Illness", "#F97316"), ("Injury", "#F97316"), ("Vet", "#818CF8"), ("Vaccination", "#0EA5E9"),
-            ("Deworming", "#0EA5E9"), ("Dentist", "#0EA5E9"), ("Farrier", "#F59E0B"), ("Bodywork", "#F59E0B"),
-            ("Bath/Grooming", "#F59E0B"), ("Observation/Behavior", "#6B7280"), ("Feed Change", "#10B981"),
-            ("General Note", "#6B7280"),
-        ]
+        base_types = [("Treatment", "#F43F5E"), ("Labs/Imaging/Vitals", "#3B82F6"), ("Symptom", "#F97316"), ("Illness", "#F97316"), ("Injury", "#F97316"), ("Vet", "#818CF8"), ("Vaccination", "#0EA5E9"), ("Deworming", "#0EA5E9"), ("Dentist", "#0EA5E9"), ("Farrier", "#F59E0B"), ("Bodywork", "#F59E0B"), ("Bath/Grooming", "#F59E0B"), ("Observation/Behavior", "#6B7280"), ("Feed Change", "#10B981"), ("General Note", "#6B7280")]
         for name, color in base_types:
             conn.execute("INSERT INTO activity_types (name, color, is_builtin) VALUES (?,?,1)", (name, color))
 
-        conn.execute("INSERT INTO short_term_meds (animal_id, drug, start, duration_days, notes) VALUES (?,?,?,?,?)",
-                     (ulyssa_id, "Citrazine", "2026-07-14", 14, "10 tabs BID"))
-        conn.execute("INSERT INTO recurring_meds (animal_id, drug, interval_days, anchor_date, notes) VALUES (?,?,?,?,?)",
-                     (tammy_id, "Pergolide injection", 14, "2026-07-07", "IM injection"))
+        conn.execute("INSERT INTO short_term_meds (animal_id, drug, start, duration_days, notes) VALUES (?,?,?,?,?)", (ulyssa_id, "Citrazine", "2026-07-14", 14, "10 tabs BID"))
+        conn.execute("INSERT INTO recurring_meds (animal_id, drug, interval_days, anchor_date, notes) VALUES (?,?,?,?,?)", (tammy_id, "Pergolide injection", 14, "2026-07-07", "IM injection"))
 
-        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)",
-                     ("pasture_note",
-                      "Current hay batch tested ESC+starch 14 (above the <10 target) — limit turnout for "
-                      "insulin-sensitive horses (Mickey, Linka) until the next batch is analyzed."))
+        pasture_note_text = "Current hay batch tested ESC+starch 14 (above the <10 target) — limit turnout for insulin-sensitive horses (Mickey, Linka) until the next batch is analyzed."
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", ("pasture_note", pasture_note_text))
         conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", ("staff_note", ""))
-        # Default owner password — MUST be changed on first login (enforced in app.py)
-        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)",
-                     ("owner_password_hash", _hash("changeme")))
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", ("owner_password_hash", _hash("changeme")))
         conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", ("owner_password_set", "0"))
+        # Default location is approximate (Minneapolis area) — correct this in Owner Area to the farm's real coordinates.
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", ("farm_lat", "44.9778"))
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", ("farm_lon", "-93.2650"))
 
 
 # ---------------------------------------------------------------------------
@@ -510,6 +456,146 @@ def get_latest_env():
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM env_logs ORDER BY date DESC LIMIT 1").fetchone()
         return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Live weather / air quality / pollen — real data via Open-Meteo (free, no
+# API key). Farm location is a setting (Owner Area) so this points at the
+# actual property rather than a guess.
+# ---------------------------------------------------------------------------
+
+def get_farm_location():
+    lat = get_setting("farm_lat", "44.9778")
+    lon = get_setting("farm_lon", "-93.2650")
+    return float(lat), float(lon)
+
+
+def set_farm_location(lat, lon):
+    set_setting("farm_lat", str(lat))
+    set_setting("farm_lon", str(lon))
+
+
+WEATHER_CODE_ICONS = {
+    0: "☀️", 1: "🌤️", 2: "⛅", 3: "☁️",
+    45: "🌫️", 48: "🌫️",
+    51: "🌦️", 53: "🌦️", 55: "🌦️",
+    61: "🌧️", 63: "🌧️", 65: "🌧️",
+    71: "🌨️", 73: "🌨️", 75: "🌨️",
+    80: "🌦️", 81: "🌧️", 82: "⛈️",
+    95: "⛈️", 96: "⛈️", 99: "⛈️",
+}
+
+
+def fetch_live_conditions():
+    """
+    Real current weather + AQI + pollen for the farm's location. Returns a
+    dict on success, or None if the request fails (no internet from this
+    server, Open-Meteo down, etc.) — callers should show a plain fallback
+    message rather than crash.
+    """
+    lat, lon = get_farm_location()
+    result = {}
+    try:
+        w = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat, "longitude": lon,
+                "current": "temperature_2m,relative_humidity_2m,weather_code",
+                "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum",
+                "past_days": 1, "forecast_days": 1,
+                "temperature_unit": "fahrenheit",
+                "precipitation_unit": "inch",
+                "timezone": "auto",
+            },
+            timeout=8,
+        )
+        w.raise_for_status()
+        wd = w.json()
+        current = wd.get("current", {})
+        daily = wd.get("daily", {})
+        result["temp_f"] = current.get("temperature_2m")
+        result["humidity_pct"] = current.get("relative_humidity_2m")
+        result["weather_code"] = current.get("weather_code")
+        result["icon"] = WEATHER_CODE_ICONS.get(current.get("weather_code"), "🌡️")
+        # past_days=1 + forecast_days=1 gives two entries: [yesterday, today]
+        highs = daily.get("temperature_2m_max", [])
+        lows = daily.get("temperature_2m_min", [])
+        precip = daily.get("precipitation_sum", [])
+        result["today_high"] = highs[-1] if highs else None
+        result["today_low"] = lows[-1] if lows else None
+        result["last_night_low"] = lows[0] if len(lows) > 1 else result["today_low"]
+        result["precip_last_2d"] = sum(p for p in precip if p is not None) if precip else None
+    except Exception:
+        return None
+
+    try:
+        a = requests.get(
+            "https://air-quality-api.open-meteo.com/v1/air-quality",
+            params={
+                "latitude": lat, "longitude": lon,
+                "current": "us_aqi,grass_pollen,birch_pollen,alder_pollen,ragweed_pollen",
+                "timezone": "auto",
+            },
+            timeout=8,
+        )
+        a.raise_for_status()
+        ad = a.json().get("current", {})
+        result["aqi"] = ad.get("us_aqi")
+        pollens = {
+            "Grass": ad.get("grass_pollen"),
+            "Birch": ad.get("birch_pollen"),
+            "Alder": ad.get("alder_pollen"),
+            "Ragweed": ad.get("ragweed_pollen"),
+        }
+        pollens = {k: v for k, v in pollens.items() if v is not None}
+        if pollens:
+            dominant = max(pollens, key=pollens.get)
+            result["pollen_dominant"] = dominant
+            result["pollen_value"] = pollens[dominant]
+        else:
+            result["pollen_dominant"] = None
+            result["pollen_value"] = None
+    except Exception:
+        # Weather succeeded but AQI/pollen failed — still show what we have.
+        result["aqi"] = None
+        result["pollen_dominant"] = None
+        result["pollen_value"] = None
+
+    return result
+
+
+def fructan_risk(conditions):
+    """
+    Simple rule-based fructan risk estimate from real conditions — cool
+    nights + sunny/dry days is the classic high-fructan pattern. This is a
+    heuristic for a general heads-up, not a substitute for hay analysis or
+    vet guidance for insulin-sensitive horses.
+    """
+    if not conditions or conditions.get("last_night_low") is None:
+        return None
+    night_low = conditions["last_night_low"]
+    day_high = conditions.get("today_high")
+    precip = conditions.get("precip_last_2d")
+    code = conditions.get("weather_code", 0)
+    sunny = code is not None and code <= 2
+
+    score = 0
+    if night_low is not None and night_low < 40:
+        score += 2
+    elif night_low is not None and night_low < 50:
+        score += 1
+    if sunny and day_high is not None and day_high > 50:
+        score += 1
+    if precip is not None and precip < 0.1:
+        score += 1
+
+    if score >= 3:
+        level, color = "High", "#EF4444"
+    elif score >= 1:
+        level, color = "Moderate", "#F59E0B"
+    else:
+        level, color = "Low", "#22C55E"
+    return {"level": level, "color": color, "night_low": night_low, "sunny": sunny, "dry": (precip is not None and precip < 0.1)}
 
 
 # ---------------------------------------------------------------------------
