@@ -48,6 +48,28 @@ ANTHROPIC_API_KEY = "sk-ant-..."
 Without a key, every other feature works fine — those two buttons just show a
 plain message instead of crashing.
 
+## Appointment briefs (vet, farrier, chiro, etc.)
+
+The home page has a **🩺 Upcoming Appointments** card that shows briefs for
+the next 3 weeks. The briefs live in ClickUp, on each appointment task in
+the 🐴 Horse Health Log (All Horses) list. The app only reads them, so they
+never go stale.
+
+- A brief shows here only once its ClickUp **Brief status** field is set to
+  **Approved**. Drafts stay hidden.
+- The brief is the `## Brief` section of the task description (or the whole
+  description if there's no such heading).
+- **Vendor links:** signed in as Owner, open a brief and copy its brief-only
+  link (`?brief=…&k=…`). Add it to the end of the app's web address and text
+  it to the vendor. That link shows only that one brief, with no sign-in, and
+  can't be edited to open anything else.
+
+Add these to Settings > Secrets (or as environment variables):
+```toml
+CLICKUP_API_TOKEN = "pk_..."   # ClickUp > Settings > Apps > API Token
+BRIEF_LINK_SECRET = "any long random phrase"   # signs vendor links
+```
+
 ## Deploying so your staff can reach it from their phones
 
 **Streamlit Community Cloud (free, easiest):**

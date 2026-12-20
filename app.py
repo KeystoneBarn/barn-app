@@ -9,6 +9,7 @@ import plotly.graph_objects as go
 import plotly.express as px
 
 import db
+import briefs
 
 st.set_page_config(page_title="Barn Home", page_icon="🐴", layout="centered")
 db.init_db()
@@ -110,6 +111,23 @@ def login_screen():
                         st.error("Wrong password.")
     st.caption("Staff can log entries, view everything, and edit the whiteboard. Owner Area (Catalog, activity types, med schedules) needs the owner password.")
 
+
+# ---------------------------------------------------------------------------
+# Vendor view: a signed brief-only link (?brief=<task>&k=<sig>) shows just
+# that one approved appointment brief — no sign-in, nothing else visible.
+# ---------------------------------------------------------------------------
+_qp = st.query_params
+if "brief" in _qp:
+    st.title("🐴 Keystone Barn")
+    _tid, _sig = _qp.get("brief", ""), _qp.get("k", "")
+    _b = briefs.one_brief(_tid) if briefs.link_is_valid(_tid, _sig) else None
+    if not _b:
+        st.error("This brief link isn't valid or the brief isn't available. Please ask Meghann for a new link.")
+    else:
+        st.subheader(_b["name"])
+        st.caption(_b["when_label"])
+        st.markdown(_b["brief"] or "_No details yet._")
+    st.stop()
 
 if st.session_state.role is None:
     login_screen()
@@ -599,6 +617,31 @@ def home_page():
                 unsafe_allow_html=True,
             )
         st.caption("Manage these schedules from a horse's Owner Area.")
+
+    # Upcoming appointment briefs — read live from ClickUp; only briefs
+    # Meghann has approved show up here.
+    with st.container(border=True):
+        st.subheader("🩺 Upcoming Appointments")
+        if not briefs.is_configured():
+            st.caption("Not connected to ClickUp yet — add CLICKUP_API_TOKEN in the app's secrets.")
+        else:
+            try:
+                upcoming = briefs.upcoming_briefs()
+            except Exception:
+                upcoming = None
+                st.error("Couldn't reach ClickUp right now — showing nothing rather than stale briefs. Try refreshing in a bit.")
+            if upcoming is not None and not upcoming:
+                st.caption("No approved appointment briefs in the next 3 weeks.")
+            for b in upcoming or []:
+                with st.expander(f'{b["when_label"]} — {b["name"]}'):
+                    st.markdown(b["brief"] or "_No details yet._")
+                    if st.session_state.role == "owner":
+                        q = briefs.vendor_query(b["id"])
+                        if q:
+                            st.caption("Brief-only link for the vendor — add this to the end of the app's web address:")
+                            st.code(q, language=None)
+                        else:
+                            st.caption("Add BRIEF_LINK_SECRET in the app's secrets to make vendor links.")
 
     # Staff whiteboard — editable by anyone
     with st.container(border=True):
